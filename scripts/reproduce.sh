@@ -12,14 +12,32 @@ echo "=== [0] Waiting for service readiness (${LAB_BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${LAB_BASE_URL}/ready" 2>/dev/null || true)"
-  if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-key-revocation-lab" and d.get("active_members")==319 else 1)' 2>/dev/null; then
-    ready_ok=1
-    break
+  if [[ -n "$resp" ]]; then
+    rc=0
+    printf '%s' "$resp" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if d.get("service") == "jusnity-key-revocation-lab":
+    if d.get("variant") == "vulnerable-main" and d.get("active_members") == 319:
+        sys.exit(0)
+    sys.exit(2)
+sys.exit(1)
+' 2>/dev/null || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      ready_ok=1
+      break
+    elif [[ "$rc" -eq 2 ]]; then
+      echo "ERROR: unexpected variant on ${LAB_BASE_URL} (expected vulnerable-main): ${resp}" >&2
+      exit 1
+    fi
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-key-revocation-lab did not become ready on ${LAB_BASE_URL} (another service on this port?)" >&2
+  echo "ERROR: jusnity-key-revocation-lab (vulnerable-main) did not become ready on ${LAB_BASE_URL} (another service on this port?)" >&2
   exit 1
 fi
 

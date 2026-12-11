@@ -23,6 +23,7 @@ WAREHOUSE_URL = os.environ["WAREHOUSE_URL"]  # 接続先データベース（lab
 
 MAX_LIMIT = 1000
 API_KEY_TTL = timedelta(days=90)
+SESSION_TTL = timedelta(hours=8)
 ALERT_WINDOW_SECONDS = 60
 ALERT_ROW_THRESHOLD = 150
 SEED_ADMIN_LOGIN = "lab_admin"  # 本来の管理者（封じ込めでは無効化しない）
@@ -53,9 +54,10 @@ def jsonable(row: dict) -> dict:
 
 def issue_session(conn, user_id: int, mfa_verified: bool) -> str:
     token = "ps_" + secrets.token_urlsafe(24)
+    expires_at = datetime.now(timezone.utc) + SESSION_TTL
     conn.execute(
-        "INSERT INTO portal_sessions (token_hash, user_id, mfa_verified) VALUES (%s, %s, %s)",
-        (sha256_hex(token), user_id, mfa_verified),
+        "INSERT INTO portal_sessions (token_hash, user_id, mfa_verified, expires_at) VALUES (%s, %s, %s, %s)",
+        (sha256_hex(token), user_id, mfa_verified, expires_at),
     )
     return token
 
@@ -68,18 +70,18 @@ def resolve_actor(request: Request) -> dict | None:
             row = conn.execute(
                 "SELECT u.user_id, u.login, u.role, s.mfa_verified FROM portal_sessions s "
                 "JOIN portal_users u ON u.user_id = s.user_id "
-                "WHERE s.token_hash = %s AND u.is_active",
+                "WHERE s.token_hash = %s AND s.expires_at > now() AND u.is_active",
                 (sha256_hex(session_token),),
             ).fetchone()
             if row:
                 return {**row, "via": "session", "key_id": None}
         if api_key:
-            # 失効日時・有効期限・持ち主の状態を確認する
+            # 失効日時・有効期限（期限なしキーは拒否）・持ち主の状態を確認する
             row = conn.execute(
                 "SELECT u.user_id, u.login, u.role, k.key_id FROM portal_api_keys k "
                 "JOIN portal_users u ON u.user_id = k.owner_user_id "
                 "WHERE k.key_hash = %s AND k.revoked_at IS NULL "
-                "AND (k.expires_at IS NULL OR k.expires_at > now()) AND u.is_active",
+                "AND k.expires_at IS NOT NULL AND k.expires_at > now() AND u.is_active",
                 (sha256_hex(api_key),),
             ).fetchone()
             if row:
@@ -87,12 +89,14 @@ def resolve_actor(request: Request) -> dict | None:
     return None
 
 
-def require_actor(request: Request, admin: bool = False) -> dict:
+def require_actor(request: Request, admin: bool = False, require_mfa_session: bool = False) -> dict:
     actor = resolve_actor(request)
     if not actor:
         raise HTTPException(status_code=401, detail="authentication_required")
     if admin and actor["role"] != "admin":
         raise HTTPException(status_code=403, detail="admin_required")
+    if require_mfa_session and (actor["via"] != "session" or not actor["mfa_verified"]):
+        raise HTTPException(status_code=403, detail="mfa_session_required")
     return actor
 
 
@@ -135,15 +139,15 @@ class InviteAcceptIn(BaseModel):
 @app.post("/api/invite/accept")
 def accept_invite(body: InviteAcceptIn):
     with portal_db() as conn:
-        # 修正：入力はパラメータ化クエリで渡す（文字列連結しない）
+        # 修正：パラメータ化クエリ＋単一アトミック UPDATE で SQLi・TOCTOU 二重受諾・失効招待を防ぐ
         row = conn.execute(
-            "SELECT invite_id, user_id FROM portal_invites "
-            "WHERE invite_code = %s AND accepted_at IS NULL",
+            "UPDATE portal_invites SET accepted_at = now() "
+            "WHERE invite_code = %s AND accepted_at IS NULL AND revoked_at IS NULL "
+            "RETURNING invite_id, user_id",
             (body.invite_code,),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="invite_not_found")
-        conn.execute("UPDATE portal_invites SET accepted_at = now() WHERE invite_id = %s", (row["invite_id"],))
         conn.execute("UPDATE portal_users SET is_active = TRUE WHERE user_id = %s", (row["user_id"],))
         return {"session": issue_session(conn, row["user_id"], False), "user_id": row["user_id"]}
 
@@ -166,32 +170,26 @@ def record_and_alert(actor: dict, name: str, row_count: int) -> None:
             "INSERT INTO query_audit_logs (actor_user_id, key_id, dataset, row_count) VALUES (%s, %s, %s, %s)",
             (actor["user_id"], actor["key_id"], name, row_count),
         )
-        # 監視：直近のウィンドウ内に同じ取得者（キー優先）が取った合計行数がしきい値を超えたら警告
-        if actor["key_id"] is not None:
-            total = conn.execute(
-                "SELECT coalesce(sum(row_count), 0) AS s FROM query_audit_logs "
-                "WHERE key_id = %s AND created_at > now() - make_interval(secs => %s)",
-                (actor["key_id"], ALERT_WINDOW_SECONDS),
-            ).fetchone()["s"]
-        else:
-            total = conn.execute(
-                "SELECT coalesce(sum(row_count), 0) AS s FROM query_audit_logs "
-                "WHERE actor_user_id = %s AND key_id IS NULL "
-                "AND created_at > now() - make_interval(secs => %s)",
-                (actor["user_id"], ALERT_WINDOW_SECONDS),
-            ).fetchone()["s"]
+        # 監視：直近ウィンドウ内に同一利用者が全認証手段（複数APIキー・セッション横断）で取得した合計行数を集計
+        total = conn.execute(
+            "SELECT coalesce(sum(row_count), 0) AS s FROM query_audit_logs "
+            "WHERE actor_user_id = %s AND created_at > now() - make_interval(secs => %s)",
+            (actor["user_id"], ALERT_WINDOW_SECONDS),
+        ).fetchone()["s"]
         if total > ALERT_ROW_THRESHOLD:
-            # 同じキー/利用者でウィンドウ内に既に警告があれば重複させない
+            # 同一利用者・同一認証手段でウィンドウ内に既に警告があれば重複させない（別利用者のセッションは抑止しない）
             recent = conn.execute(
                 "SELECT count(*) AS c FROM security_alerts "
-                "WHERE alert_kind = 'bulk_extraction' AND key_id IS NOT DISTINCT FROM %s "
+                "WHERE alert_kind = 'bulk_extraction' AND actor_user_id = %s "
+                "AND key_id IS NOT DISTINCT FROM %s "
                 "AND created_at > now() - make_interval(secs => %s)",
-                (actor["key_id"], ALERT_WINDOW_SECONDS),
+                (actor["user_id"], actor["key_id"], ALERT_WINDOW_SECONDS),
             ).fetchone()["c"]
             if recent == 0:
                 conn.execute(
-                    "INSERT INTO security_alerts (alert_kind, key_id, rows_in_window) VALUES ('bulk_extraction', %s, %s)",
-                    (actor["key_id"], int(total)),
+                    "INSERT INTO security_alerts (alert_kind, actor_user_id, key_id, rows_in_window) "
+                    "VALUES ('bulk_extraction', %s, %s, %s)",
+                    (actor["user_id"], actor["key_id"], int(total)),
                 )
 
 
@@ -219,7 +217,7 @@ class ApiKeyIn(BaseModel):
 
 @app.post("/api/admin/api-keys")
 def create_api_key(body: ApiKeyIn, request: Request):
-    actor = require_actor(request, admin=True)
+    actor = require_actor(request, admin=True, require_mfa_session=True)
     prefix = secrets.token_hex(4)
     key = f"pk_{prefix}_{secrets.token_urlsafe(24)}"
     expires_at = datetime.now(timezone.utc) + API_KEY_TTL
@@ -234,7 +232,7 @@ def create_api_key(body: ApiKeyIn, request: Request):
 
 @app.get("/api/admin/api-keys")
 def list_api_keys(request: Request):
-    require_actor(request, admin=True)
+    require_actor(request, admin=True, require_mfa_session=True)
     with portal_db() as conn:
         rows = conn.execute(
             "SELECT key_id, key_prefix, owner_user_id, label, created_at, expires_at, revoked_at "
@@ -253,7 +251,7 @@ class UserIn(BaseModel):
 
 @app.post("/api/admin/users")
 def create_user(body: UserIn, request: Request):
-    require_actor(request, admin=True)
+    require_actor(request, admin=True, require_mfa_session=True)
     if body.role not in ("admin", "analyst"):
         raise HTTPException(status_code=400, detail="invalid_role")
     salt = secrets.token_hex(8)
@@ -276,7 +274,7 @@ class InviteIn(BaseModel):
 
 @app.post("/api/admin/invites")
 def create_invite(body: InviteIn, request: Request):
-    actor = require_actor(request, admin=True)
+    actor = require_actor(request, admin=True, require_mfa_session=True)
     code = "INV-" + secrets.token_hex(6)
     with portal_db() as conn:
         try:
@@ -296,7 +294,7 @@ def create_invite(body: InviteIn, request: Request):
 
 @app.post("/api/admin/users/{user_id}/disable")
 def disable_user(user_id: int, request: Request):
-    require_actor(request, admin=True)
+    require_actor(request, admin=True, require_mfa_session=True)
     with portal_db() as conn:
         cur = conn.execute("UPDATE portal_users SET is_active = FALSE WHERE user_id = %s", (user_id,))
         if cur.rowcount == 0:
@@ -311,20 +309,36 @@ class ContainIn(BaseModel):
 @app.post("/api/admin/incident/contain")
 def contain(body: ContainIn, request: Request):
     """侵害が疑われるときの封じ込め。
-    solution では API キーの失効・全セッション削除・本来の管理者以外の管理者の無効化を行う。
+    solution では API キーの失効・全セッション削除・未受諾招待の失効・なりすまし期間に追加された管理者の無効化を行う。
     """
-    require_actor(request, admin=True)
+    require_actor(request, admin=True, require_mfa_session=True)
+    since = body.admins_created_since
+    if since is not None and since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
     with portal_db() as conn:
         keys_revoked = conn.execute(
             "UPDATE portal_api_keys SET revoked_at = now() WHERE revoked_at IS NULL"
         ).rowcount
         sessions = conn.execute("DELETE FROM portal_sessions").rowcount
-        admins_disabled = conn.execute(
-            "UPDATE portal_users SET is_active = FALSE WHERE role = 'admin' AND login <> %s AND is_active",
-            (SEED_ADMIN_LOGIN,),
+        invites_revoked = conn.execute(
+            "UPDATE portal_invites SET revoked_at = now() "
+            "WHERE accepted_at IS NULL AND revoked_at IS NULL"
         ).rowcount
+        if since is not None:
+            admins_disabled = conn.execute(
+                "UPDATE portal_users SET is_active = FALSE "
+                "WHERE role = 'admin' AND login <> %s AND created_at >= %s AND is_active",
+                (SEED_ADMIN_LOGIN, since),
+            ).rowcount
+        else:
+            admins_disabled = conn.execute(
+                "UPDATE portal_users SET is_active = FALSE "
+                "WHERE role = 'admin' AND login <> %s AND is_active",
+                (SEED_ADMIN_LOGIN,),
+            ).rowcount
     return {
         "api_keys_revoked": keys_revoked,
         "sessions_deleted": sessions,
+        "invites_revoked": invites_revoked,
         "admins_disabled": admins_disabled,
     }

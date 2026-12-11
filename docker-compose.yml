@@ -27,6 +27,13 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - frontend
       - backend

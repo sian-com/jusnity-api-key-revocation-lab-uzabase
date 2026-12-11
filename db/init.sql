@@ -27,7 +27,8 @@ CREATE TABLE portal_invites (
     user_id     integer NOT NULL REFERENCES portal_users(user_id),
     created_by  integer REFERENCES portal_users(user_id),
     created_at  timestamptz NOT NULL DEFAULT now(),
-    accepted_at timestamptz
+    accepted_at timestamptz,
+    revoked_at  timestamptz
 );
 
 CREATE TABLE portal_sessions (
@@ -35,7 +36,8 @@ CREATE TABLE portal_sessions (
     token_hash   text UNIQUE NOT NULL,
     user_id      integer NOT NULL REFERENCES portal_users(user_id),
     mfa_verified boolean NOT NULL,
-    created_at   timestamptz NOT NULL DEFAULT now()
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL DEFAULT (now() + interval '8 hours')
 );
 
 CREATE TABLE portal_api_keys (
@@ -49,7 +51,7 @@ CREATE TABLE portal_api_keys (
     revoked_at    timestamptz
 );
 
--- 取得の記録（誰が・どの API キーで・どのデータを・何行）。記録は残すが、main では誰も見ていない
+-- 取得の記録（誰が・どの API キーで・どのデータを・何行）。solution では直近ウィンドウの合計を監視する
 CREATE TABLE query_audit_logs (
     log_id        bigserial PRIMARY KEY,
     actor_user_id integer,
@@ -59,10 +61,11 @@ CREATE TABLE query_audit_logs (
     created_at    timestamptz NOT NULL DEFAULT now()
 );
 
--- 大量取得などの警告を書く表（main では何も書き込まれない）
+-- 大量取得などの警告を書く表（solution ではしきい値超えの取得で追記する）
 CREATE TABLE security_alerts (
     alert_id       serial PRIMARY KEY,
     alert_kind     text NOT NULL,
+    actor_user_id  integer,
     key_id         integer,
     rows_in_window integer,
     created_at     timestamptz NOT NULL DEFAULT now()
@@ -146,8 +149,11 @@ WHERE status = 'active';
 -- ------------------------------------------------------------------
 -- 権限
 -- ------------------------------------------------------------------
-GRANT ALL ON ALL TABLES IN SCHEMA public TO portal_app;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO portal_app;
+-- 最小権限：アプリ用ロールには表ごとの必要最小限の権限のみ付与する（監査・警告表は追記専用）
+GRANT SELECT, INSERT, UPDATE ON portal_users, portal_invites, portal_api_keys TO portal_app;
+GRANT SELECT, INSERT, DELETE ON portal_sessions TO portal_app;
+GRANT SELECT, INSERT ON query_audit_logs, security_alerts TO portal_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO portal_app;
 
 -- 最小権限：接続用ロールは個人情報を除いたビューだけを読める。
 -- 個人情報の元表（member_profiles）とカード情報の一部（card_partials）への SELECT は与えない。

@@ -149,6 +149,8 @@ WHERE status = 'active';
 GRANT ALL ON ALL TABLES IN SCHEMA public TO portal_app;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO portal_app;
 
--- 接続用ロールは接続先の表をすべて読める（個人情報の元表・カード情報の一部・退会者の行を含む）
+-- 最小権限：接続用ロールは個人情報を除いたビューだけを読める。
+-- 個人情報の元表（member_profiles）とカード情報の一部（card_partials）への SELECT は与えない。
+-- ビューは所有者（postgres）の権限で実行されるため、元表の SELECT が無くてもビューは読める。
 GRANT USAGE ON SCHEMA warehouse TO lab_bi_reader;
-GRANT SELECT ON ALL TABLES IN SCHEMA warehouse TO lab_bi_reader;
+GRANT SELECT ON warehouse.member_activity TO lab_bi_reader;

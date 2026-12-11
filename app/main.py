@@ -1,34 +1,38 @@
 """教材用の小さな分析ポータル（架空データ）。
 
-main ブランチは脆弱性のある構成。実在の製品・サービスのコードではなく、
-公式発表に書かれた「構造」を教材として自作したもの。
+solution ブランチ：4つの層を独立に修正した構成。
+  [1] コード層   : 招待受諾をパラメータ化クエリにし、ログイン前のSQLインジェクションを塞ぐ
+  [2] 権限層     : 個人情報の元表データセットを API から外す（DB も最小権限）
+  [3] 運用層     : APIキーに有効期限を付け、封じ込めで失効・セッション削除・なりすまし管理者の無効化
+  [4] 監視層     : 短時間の大量取得を security_alerts に記録する
 """
 import hashlib
 import os
 import secrets
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 SERVICE_ID = "jusnity-key-revocation-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DB_URL = os.environ["DATABASE_URL"]          # 分析ポータル自身の管理データ（portal_app）
 WAREHOUSE_URL = os.environ["WAREHOUSE_URL"]  # 接続先データベース（lab_bi_reader）
 
 MAX_LIMIT = 1000
+API_KEY_TTL = timedelta(days=90)
+ALERT_WINDOW_SECONDS = 60
+ALERT_ROW_THRESHOLD = 150
+SEED_ADMIN_LOGIN = "lab_admin"  # 本来の管理者（封じ込めでは無効化しない）
 
-# データセットの登録。管理者は個人情報を含む元表も読める
+# 最小権限：個人情報を除いたビューだけを API のデータセットとして提供する
 DATASETS = {
     "member_activity": {"table": "warehouse.member_activity", "order": "member_ref", "roles": {"admin", "analyst"}},
-    "member_profiles": {"table": "warehouse.member_profiles", "order": "member_id", "roles": {"admin"}},
-    "card_partials": {"table": "warehouse.card_partials", "order": "member_id", "roles": {"admin"}},
 }
 
-app = FastAPI(title="demo analytics portal (lab)")
+app = FastAPI(title="demo analytics portal (lab)", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def portal_db():
@@ -57,23 +61,25 @@ def issue_session(conn, user_id: int, mfa_verified: bool) -> str:
 
 
 def resolve_actor(request: Request) -> dict | None:
-    """X-Portal-Session（セッション）か X-Portal-Key（API キー）から利用者を引く。"""
     session_token = request.headers.get("x-portal-session")
     api_key = request.headers.get("x-portal-key")
     with portal_db() as conn:
         if session_token:
             row = conn.execute(
                 "SELECT u.user_id, u.login, u.role, s.mfa_verified FROM portal_sessions s "
-                "JOIN portal_users u ON u.user_id = s.user_id WHERE s.token_hash = %s",
+                "JOIN portal_users u ON u.user_id = s.user_id "
+                "WHERE s.token_hash = %s AND u.is_active",
                 (sha256_hex(session_token),),
             ).fetchone()
             if row:
                 return {**row, "via": "session", "key_id": None}
         if api_key:
-            # 失効日時・有効期限・持ち主の状態を見ていない
+            # 失効日時・有効期限・持ち主の状態を確認する
             row = conn.execute(
                 "SELECT u.user_id, u.login, u.role, k.key_id FROM portal_api_keys k "
-                "JOIN portal_users u ON u.user_id = k.owner_user_id WHERE k.key_hash = %s",
+                "JOIN portal_users u ON u.user_id = k.owner_user_id "
+                "WHERE k.key_hash = %s AND k.revoked_at IS NULL "
+                "AND (k.expires_at IS NULL OR k.expires_at > now()) AND u.is_active",
                 (sha256_hex(api_key),),
             ).fetchone()
             if row:
@@ -128,17 +134,13 @@ class InviteAcceptIn(BaseModel):
 
 @app.post("/api/invite/accept")
 def accept_invite(body: InviteAcceptIn):
-    """ログイン前に呼べる招待受諾。受諾するとそのままサインインする（多要素認証は後で設定する想定）。"""
     with portal_db() as conn:
-        # 脆弱性：入力を文字列連結で SQL に埋め込んでいる（CWE-89）
-        sql = (
+        # 修正：入力はパラメータ化クエリで渡す（文字列連結しない）
+        row = conn.execute(
             "SELECT invite_id, user_id FROM portal_invites "
-            f"WHERE invite_code = '{body.invite_code}' AND accepted_at IS NULL"
-        )
-        try:
-            row = conn.execute(sql).fetchone()
-        except psycopg.Error as exc:
-            return JSONResponse(status_code=500, content={"detail": "query_failed", "error": str(exc)})
+            "WHERE invite_code = %s AND accepted_at IS NULL",
+            (body.invite_code,),
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="invite_not_found")
         conn.execute("UPDATE portal_invites SET accepted_at = now() WHERE invite_id = %s", (row["invite_id"],))
@@ -158,6 +160,41 @@ def list_datasets(request: Request):
     return {"datasets": [name for name, d in DATASETS.items() if actor["role"] in d["roles"]]}
 
 
+def record_and_alert(actor: dict, name: str, row_count: int) -> None:
+    with portal_db() as conn:
+        conn.execute(
+            "INSERT INTO query_audit_logs (actor_user_id, key_id, dataset, row_count) VALUES (%s, %s, %s, %s)",
+            (actor["user_id"], actor["key_id"], name, row_count),
+        )
+        # 監視：直近のウィンドウ内に同じ取得者（キー優先）が取った合計行数がしきい値を超えたら警告
+        if actor["key_id"] is not None:
+            total = conn.execute(
+                "SELECT coalesce(sum(row_count), 0) AS s FROM query_audit_logs "
+                "WHERE key_id = %s AND created_at > now() - make_interval(secs => %s)",
+                (actor["key_id"], ALERT_WINDOW_SECONDS),
+            ).fetchone()["s"]
+        else:
+            total = conn.execute(
+                "SELECT coalesce(sum(row_count), 0) AS s FROM query_audit_logs "
+                "WHERE actor_user_id = %s AND key_id IS NULL "
+                "AND created_at > now() - make_interval(secs => %s)",
+                (actor["user_id"], ALERT_WINDOW_SECONDS),
+            ).fetchone()["s"]
+        if total > ALERT_ROW_THRESHOLD:
+            # 同じキー/利用者でウィンドウ内に既に警告があれば重複させない
+            recent = conn.execute(
+                "SELECT count(*) AS c FROM security_alerts "
+                "WHERE alert_kind = 'bulk_extraction' AND key_id IS NOT DISTINCT FROM %s "
+                "AND created_at > now() - make_interval(secs => %s)",
+                (actor["key_id"], ALERT_WINDOW_SECONDS),
+            ).fetchone()["c"]
+            if recent == 0:
+                conn.execute(
+                    "INSERT INTO security_alerts (alert_kind, key_id, rows_in_window) VALUES ('bulk_extraction', %s, %s)",
+                    (actor["key_id"], int(total)),
+                )
+
+
 @app.get("/api/datasets/{name}/rows")
 def dataset_rows(name: str, request: Request, offset: int = 0, limit: int = 100):
     actor = require_actor(request)
@@ -172,12 +209,7 @@ def dataset_rows(name: str, request: Request, offset: int = 0, limit: int = 100)
         rows = wconn.execute(
             f"SELECT * FROM {ds['table']} ORDER BY {ds['order']} LIMIT %s OFFSET %s", (limit, offset)
         ).fetchall()
-    with portal_db() as conn:
-        # 取得の記録は残す。ただし誰も監視していない
-        conn.execute(
-            "INSERT INTO query_audit_logs (actor_user_id, key_id, dataset, row_count) VALUES (%s, %s, %s, %s)",
-            (actor["user_id"], actor["key_id"], name, len(rows)),
-        )
+    record_and_alert(actor, name, len(rows))
     return {"dataset": name, "offset": offset, "count": len(rows), "rows": [jsonable(r) for r in rows]}
 
 
@@ -190,14 +222,14 @@ def create_api_key(body: ApiKeyIn, request: Request):
     actor = require_actor(request, admin=True)
     prefix = secrets.token_hex(4)
     key = f"pk_{prefix}_{secrets.token_urlsafe(24)}"
+    expires_at = datetime.now(timezone.utc) + API_KEY_TTL
     with portal_db() as conn:
-        # 有効期限なし
         row = conn.execute(
-            "INSERT INTO portal_api_keys (key_prefix, key_hash, owner_user_id, label) VALUES (%s, %s, %s, %s) "
-            "RETURNING key_id, expires_at",
-            (prefix, sha256_hex(key), actor["user_id"], body.label),
+            "INSERT INTO portal_api_keys (key_prefix, key_hash, owner_user_id, label, expires_at) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING key_id, expires_at",
+            (prefix, sha256_hex(key), actor["user_id"], body.label, expires_at),
         ).fetchone()
-    return {"key_id": row["key_id"], "key_prefix": prefix, "key": key, "expires_at": row["expires_at"]}
+    return {"key_id": row["key_id"], "key_prefix": prefix, "key": key, "expires_at": jsonable(row)["expires_at"]}
 
 
 @app.get("/api/admin/api-keys")
@@ -278,8 +310,21 @@ class ContainIn(BaseModel):
 
 @app.post("/api/admin/incident/contain")
 def contain(body: ContainIn, request: Request):
-    """侵害が疑われるときの封じ込め。main はセッションを消すだけで、API キーと追加された管理者は残る。"""
+    """侵害が疑われるときの封じ込め。
+    solution では API キーの失効・全セッション削除・本来の管理者以外の管理者の無効化を行う。
+    """
     require_actor(request, admin=True)
     with portal_db() as conn:
+        keys_revoked = conn.execute(
+            "UPDATE portal_api_keys SET revoked_at = now() WHERE revoked_at IS NULL"
+        ).rowcount
         sessions = conn.execute("DELETE FROM portal_sessions").rowcount
-    return {"sessions_deleted": sessions}
+        admins_disabled = conn.execute(
+            "UPDATE portal_users SET is_active = FALSE WHERE role = 'admin' AND login <> %s AND is_active",
+            (SEED_ADMIN_LOGIN,),
+        ).rowcount
+    return {
+        "api_keys_revoked": keys_revoked,
+        "sessions_deleted": sessions,
+        "admins_disabled": admins_disabled,
+    }
